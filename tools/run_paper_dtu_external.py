@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from paper_tables import ROOT, read_csv, write_csv
-from run_paper_dtu_fusion import NAMES, fuse_scan, sample_depth, score_cloud
+from run_paper_dtu_fusion import NAMES, fuse_scan, fusion_backend, sample_depth, score_cloud
 from datasets.data_io import read_pfm
 
 
@@ -232,7 +232,9 @@ def score(args, views, destination):
                 raise FileNotFoundError(file)
     options = protocol['configurations'][NAMES[0]]['options']
     rows, view_rows = region_metrics(args, views, reference_folders, output, destination, options)
+    fusion_device = getattr(args, 'fusion_device', 'cpu')
     settings = SimpleNamespace(pixel_threshold=pixel, relative_threshold=relative, min_consistent=min_sources,
+                               fusion_device=fusion_device,
                                evaluator=args.evaluator.resolve(), dtu_eval_root=args.dtu_eval_root.resolve())
     ply = destination / f'{args.scan}.ply'
     external = fuse_scan(destination / 'depth', ply, settings)
@@ -249,6 +251,7 @@ def score(args, views, destination):
         **setup, dtu_reference=str(args.dtu_root.resolve()), gomvs_export=str(output),
         common_fusion_pixels=pixel, common_fusion_relative_depth=relative, min_consistent_sources=min_sources,
         evaluator_sha256=protocol['evaluator_sha256'], depth_unit='mm',
+        gomvs_fusion_device=fusion_device,
         paired_population='fixed GT masks, shared finite positive prediction support'))
     print(f'{args.scan}: GoMVS point-cloud Overall {external["overall_mm"]:.4f} mm. Results: {destination}')
 
@@ -260,16 +263,32 @@ def main():
     parser.add_argument('--outdir', type=Path, default=OUTPUT)
     commands = parser.add_subparsers(dest='command', required=True)
     preparation = commands.add_parser('prepare')
-    preparation.add_argument('gomvs_dtu', type=Path)
-    preparation.add_argument('normal_root', type=Path)
+    preparation.add_argument('gomvs_dtu', help='GOMVS_DTU, parent of the scan image and camera directory')
+    preparation.add_argument('normal_root', help='GOMVS_NORMALS, parent of the scan normal-map directory')
     evaluation = commands.add_parser('score')
     evaluation.add_argument('dtu_root', type=Path)
     evaluation.add_argument('gomvs_output', type=Path)
     evaluation.add_argument('--evaluator', type=Path, required=True)
     evaluation.add_argument('--dtu_eval_root', type=Path, required=True)
+    evaluation.add_argument('--fusion-device', choices=('cpu', 'cuda'), default='cpu',
+                            help='Device for geometric point-cloud fusion (default: cpu)')
     args = parser.parse_args()
     if args.scan not in (ROOT / 'lists/dtu/test.txt').read_text(encoding='ascii').split():
         parser.error('--scan must be in the DTU test split')
+    if args.command == 'prepare':
+        for option, variable in (('gomvs_dtu', 'GOMVS_DTU'), ('normal_root', 'GOMVS_NORMALS')):
+            value = getattr(args, option)
+            if not value.strip():
+                preparation.error(f'{variable} is empty. Pass the dataset root that contains {args.scan}/.')
+            root = Path(value).resolve()
+            if not (root / args.scan).is_dir():
+                preparation.error(f'{variable} must be the parent of {args.scan}/. Missing: {root / args.scan}')
+            setattr(args, option, root)
+    else:
+        try:
+            fusion_backend(args.fusion_device)
+        except RuntimeError as error:
+            evaluation.error(str(error))
     destination = args.outdir.resolve() / args.scan
     views = load_views(args.cache / 'test' / 'depth' / NAMES[0] / args.scan)
     if args.command == 'prepare':

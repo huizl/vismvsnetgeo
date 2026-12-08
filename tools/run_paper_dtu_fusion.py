@@ -20,58 +20,90 @@ NAMES = ('Base', 'Base+B', 'Base+A+B+C')
 PILOT_SCANS = {'val': ('scan5', 'scan17'), 'test': ('scan4', 'scan12')}
 
 
-def project(points, intrinsics):
+def fusion_backend(device):
+    if device == 'cpu':
+        return np
+    try:
+        import torch
+    except ImportError as error:
+        raise RuntimeError('CUDA fusion requires PyTorch with CUDA support.') from error
+    if not torch.cuda.is_available():
+        raise RuntimeError('CUDA fusion requires a visible CUDA device. Check CUDA_VISIBLE_DEVICES.')
+    return torch
+
+
+def project(points, intrinsics, arrays=np):
     projected = intrinsics @ points
     z = projected[2]
-    safe_z = np.where(z > 0, z, 1)
+    safe_z = arrays.where(z > 0, z, 1)
     return projected[0] / safe_z, projected[1] / safe_z, z
 
 
-def sample_depth(depth, x, y):
+def sample_depth(depth, x, y, arrays=np):
     height, width = depth.shape
-    inside = np.isfinite(x) & np.isfinite(y) & (x >= 0) & (x <= width - 1) & (y >= 0) & (y <= height - 1)
-    x = np.where(inside, x, 0)
-    y = np.where(inside, y, 0)
-    x0, y0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
-    x1, y1 = np.minimum(x0 + 1, width - 1), np.minimum(y0 + 1, height - 1)
-    values = np.stack((depth[y0, x0], depth[y0, x1], depth[y1, x0], depth[y1, x1]))
+    inside = arrays.isfinite(x) & arrays.isfinite(y) & (x >= 0) & (x <= width - 1) & (y >= 0) & (y <= height - 1)
+    x = arrays.where(inside, x, 0)
+    y = arrays.where(inside, y, 0)
+    if arrays is np:
+        x0, y0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
+    else:
+        x0, y0 = x.long(), y.long()
+    x1, y1 = (x0 + 1).clip(0, width - 1), (y0 + 1).clip(0, height - 1)
+    values = arrays.stack((depth[y0, x0], depth[y0, x1], depth[y1, x0], depth[y1, x1]))
     wx, wy = x - x0, y - y0
-    weights = np.stack(((1 - wx) * (1 - wy), wx * (1 - wy), (1 - wx) * wy, wx * wy))
-    valid = np.isfinite(values) & (values > 0)
-    inside &= (valid | (weights == 0)).all(axis=0)
-    return (np.where(valid, values, 0) * weights).sum(axis=0), inside
+    weights = arrays.stack(((1 - wx) * (1 - wy), wx * (1 - wy), (1 - wx) * wy, wx * wy))
+    valid = arrays.isfinite(values) & (values > 0)
+    inside &= (valid | (weights == 0)).all(0)
+    return (arrays.where(valid, values, 0) * weights).sum(0), inside
 
 
-def fuse_view(reference, sources, pixel_threshold, relative_threshold, min_consistent):
+def fuse_view(reference, sources, pixel_threshold, relative_threshold, min_consistent, arrays=np):
     depth, k, extrinsics = (reference[key] for key in ('depth', 'intrinsics', 'extrinsics'))
-    y, x = np.nonzero(np.isfinite(depth) & (depth > 0))
-    depth = depth[y, x].astype(np.float64)
-    pixels = np.stack((x, y, np.ones_like(x)))
-    rays = np.linalg.solve(k, pixels)
+    y, x = arrays.where(arrays.isfinite(depth) & (depth > 0))
+    depth = depth[y, x]
+    pixels = arrays.stack((x, y, arrays.ones_like(x)))
+    if arrays is np:
+        depth = depth.astype(np.float64)
+        depth_sum = depth.copy()
+    else:
+        pixels = pixels.to(dtype=depth.dtype)
+        depth_sum = depth.clone()
+
+    def camera_array(matrix):
+        if arrays is np:
+            return matrix
+        return arrays.as_tensor(matrix, dtype=depth.dtype, device=depth.device)
+
+    # Keep the small camera transforms in the same NumPy precision on both backends.
+    k = camera_array(k)
+    rays = arrays.linalg.solve(k, pixels)
     camera_to_world = np.linalg.inv(extrinsics)
     reference_points = rays * depth
-    votes = np.zeros(len(depth), dtype=np.int16)
-    depth_sum = depth.copy()
+    votes = arrays.zeros_like(x, dtype=arrays.int16)
     for source in sources:
         src_k, src_ext = source['intrinsics'], source['extrinsics']
         ref_to_src = src_ext @ camera_to_world
+        src_to_ref = camera_array(np.linalg.inv(ref_to_src))
+        ref_to_src, src_k = camera_array(ref_to_src), camera_array(src_k)
         src_points = ref_to_src[:3, :3] @ reference_points + ref_to_src[:3, 3:4]
-        sx, sy, sz = project(src_points, src_k)
-        src_depth, inside = sample_depth(source['depth'], sx, sy)
-        src_rays = np.linalg.solve(src_k, np.stack((sx, sy, np.ones_like(sx))))
-        src_to_ref = np.linalg.inv(ref_to_src)
+        sx, sy, sz = project(src_points, src_k, arrays)
+        src_depth, inside = sample_depth(source['depth'], sx, sy, arrays)
+        src_rays = arrays.linalg.solve(src_k, arrays.stack((sx, sy, arrays.ones_like(sx))))
         back = src_to_ref[:3, :3] @ (src_rays * src_depth) + src_to_ref[:3, 3:4]
-        bx, by, bz = project(back, k)
+        bx, by, bz = project(back, k, arrays)
         match = (
             inside & (sz > 0) & (bz > 0) &
-            (np.hypot(bx - x, by - y) < pixel_threshold) &
-            (np.abs(bz - depth) < relative_threshold * depth)
+            (arrays.hypot(bx - x, by - y) < pixel_threshold) &
+            (arrays.abs(bz - depth) < relative_threshold * depth)
         )
         votes += match
-        depth_sum += np.where(match, bz, 0)
+        depth_sum += arrays.where(match, bz, 0)
     keep = votes >= min_consistent
     averaged_depth = depth_sum[keep] / (1 + votes[keep])
-    xyz = camera_to_world[:3, :3] @ (rays[:, keep] * averaged_depth) + camera_to_world[:3, 3:4]
+    world = camera_array(camera_to_world)
+    xyz = world[:3, :3] @ (rays[:, keep] * averaged_depth) + world[:3, 3:4]
+    if arrays is not np:
+        xyz = xyz.cpu().numpy()
     return xyz.T.astype('<f4'), len(depth)
 
 
@@ -143,20 +175,25 @@ def export_depths(args, folder, protocol, scanlist):
 
 def fuse_scan(depth_dir, ply_path, args):
     start = perf_counter()
+    device = getattr(args, 'fusion_device', 'cpu')
+    arrays = fusion_backend(device)
     views = json.loads((depth_dir / 'views.json').read_text(encoding='utf-8'))
     if not views or len({view['view'] for view in views}) != len(views):
         raise ValueError(f'{depth_dir}: empty or duplicate reference views')
     depths = {}
     for view in views:
         with np.load(depth_dir / f"{view['view']:08d}.npz", allow_pickle=False) as data:
-            depths[view['view']] = dict(data)
+            record = dict(data)
+        if arrays is not np:
+            record['depth'] = arrays.as_tensor(record['depth'], device='cuda', dtype=arrays.float64)
+        depths[view['view']] = record
     clouds, valid = [], 0
     for view in views:
         missing = set(view['sources']) - depths.keys()
         if missing:
             raise ValueError(f'{depth_dir}: missing source depth maps {sorted(missing)}')
         points, count = fuse_view(depths[view['view']], [depths[src] for src in view['sources']],
-                                  args.pixel_threshold, args.relative_threshold, args.min_consistent)
+                                  args.pixel_threshold, args.relative_threshold, args.min_consistent, arrays)
         valid += count
         clouds.append(points)
     points = np.concatenate(clouds)
@@ -237,6 +274,8 @@ def main():
     parser.add_argument('--pixel_threshold', type=float, default=1.0)
     parser.add_argument('--relative_threshold', type=float, default=0.01)
     parser.add_argument('--min_consistent', type=int, default=2)
+    parser.add_argument('--fusion-device', choices=('cpu', 'cuda'), default='cpu',
+                        help='Device for geometric point-cloud fusion (default: cpu)')
     parser.add_argument('--num_workers', type=int, default=2)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--fusion_only', action='store_true', help='Reuse already exported depth maps')
@@ -250,6 +289,11 @@ def main():
         parser.error('provide both --evaluator and --dtu_eval_root to evaluate point clouds')
     if args.score_only and not args.evaluator:
         parser.error('--score_only requires --evaluator and --dtu_eval_root')
+    if not args.score_only:
+        try:
+            fusion_backend(args.fusion_device)
+        except RuntimeError as error:
+            parser.error(str(error))
     if not args.score_only and (args.dtu_root is None or args.checkpoint_root is None):
         parser.error('dtu_root and checkpoint_root are required for depth export or fusion')
     if not all(math.isfinite(x) and x > 0 for x in (args.pixel_threshold, args.relative_threshold)):
@@ -284,6 +328,7 @@ def main():
         if missing:
             parser.error('missing checkpoint files: ' + ', '.join(missing))
     settings = dict(split=args.split, series=args.series, scans=args.scans, depth_unit='mm',
+                    fusion_device=args.fusion_device,
                     pixel_threshold=args.pixel_threshold, relative_threshold=args.relative_threshold,
                     min_consistent_source_views=args.min_consistent, configurations=protocols,
                     evaluator=str(args.evaluator) if args.evaluator else None,

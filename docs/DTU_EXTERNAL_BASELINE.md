@@ -21,6 +21,8 @@
 | `DTU_EVALUATOR` | 此前评分用的 `DTUeval-python/eval.py` |
 | `DTU_EVAL_ROOT` | 包含 `ObsMask` 和 `Points` 的评测数据根目录 |
 
+`GOMVS_DTU` 和 `GOMVS_NORMALS` 都填写各自 `scan4` 的上一级目录。在运行命令的同一个终端设置这两个变量。`prepare` 检查文件与相机参数，推理阶段使用 3 号 GPU。
+
 ## 推理与评分
 
 ```bash
@@ -30,7 +32,7 @@ python tools/run_paper_dtu_external.py prepare \
   cd "${GOMVS_REPO:?set GOMVS_REPO}" || exit
   git rev-parse HEAD > "$case_dir/gomvs_commit.txt" || exit
   sha256sum "${GOMVS_CKPT:?set GOMVS_CKPT}" > "$case_dir/gomvs_checkpoint.sha256" || exit
-  CUDA_VISIBLE_DEVICES=0 "${GOMVS_PYTHON:?set GOMVS_PYTHON}" test.py \
+  CUDA_VISIBLE_DEVICES=3 "${GOMVS_PYTHON:?set GOMVS_PYTHON}" test.py \
     --dataset general_eval --testpath "$case_dir/gomvs_input" \
     --normalpath "$GOMVS_NORMALS" --testlist "$case_dir/scans.txt" \
     --loadckpt "$GOMVS_CKPT" --outdir "$case_dir/gomvs_output" \
@@ -50,6 +52,8 @@ python tools/run_paper_dtu_external.py score \
   "$DTU_TRAIN" "$case_dir/gomvs_output" \
   --evaluator "$DTU_EVALUATOR" --dtu_eval_root "$DTU_EVAL_ROOT"
 ```
+
+默认使用 CPU 融合。若要在 3 号 GPU 上融合，在评分命令的 `python` 前加 `CUDA_VISIBLE_DEVICES=3`，并在命令末尾加 `--fusion-device cuda`。参考图区域统计和 DTU 点云距离评分仍由 CPU 执行。评分协议会记录 GoMVS 融合使用的设备。正式批跑切换设备前，可另存一次 `scan4` 结果，比较 CPU 和 GPU 的点数、Accuracy、Completeness 和 Overall。
 
 ## 结果与口径
 
