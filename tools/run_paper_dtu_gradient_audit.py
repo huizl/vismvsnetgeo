@@ -12,6 +12,7 @@ from torch.utils.data._utils.collate import default_collate
 from paper_tables import ROOT, SERIES, write_csv
 from datasets.dtu_yao import MVSDataset
 from models.dynamic_visibility import ground_truth_pair_visibility
+from models.model_variants import MODEL_VARIANTS
 from models.vismvsnet_oa import VisMVSLoss
 from tools.eval_region_metrics_dtu_yao import build_model, load_checkpoint, to_cuda
 
@@ -89,13 +90,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtu_root', type=Path)
     parser.add_argument('checkpoint_root', type=Path)
+    parser.add_argument('--model-type', default='oa_hyp',
+                        choices=tuple(name for name, variant in MODEL_VARIANTS.items()
+                                      if variant.occlusion_supervision))
     parser.add_argument('--series', choices=('all', *SERIES), default='all')
     parser.add_argument('--stage', choices=(1, 2, 3), type=int, default=3)
     parser.add_argument('--visibility_downsample', type=int, default=2)
     parser.add_argument('--outdir', type=Path, default=ROOT / 'outputs/first_batch_existing_weights/dtu_gradient_audit')
     args = parser.parse_args()
     options = json.loads((ROOT / 'tools/paper_eval_args.example.json').read_text(encoding='utf-8'))
-    settings = SimpleNamespace(**options, model_type='oa_hyp', vismode='soft', range_sigma_scale=2.0,
+    settings = SimpleNamespace(**options, model_type=args.model_type, vismode='soft', range_sigma_scale=2.0,
                                range_min_scale=1.0, range_max_scale=2.0, hypothesis_residual_scale=1.0)
     dataset = MVSDataset(str(args.dtu_root), str(ROOT / 'lists/dtu/test.txt'), 'test', 5,
                          settings.numdepth, settings.interval_scale, return_visibility_gt=True,
@@ -107,13 +111,13 @@ def main():
         raise ValueError('The DTU dataset is missing fixed audit samples')
     rows = []
     for series in SERIES if args.series == 'all' else (args.series,):
-        checkpoint = (args.checkpoint_root / f'oa_hyp_{series.lower()}' / 'best_2mm.ckpt').resolve()
+        checkpoint = (args.checkpoint_root / f'{args.model_type}_{series.lower()}' / 'best_2mm.ckpt').resolve()
         model = build_model(settings).cuda().eval()
         load_checkpoint(model, checkpoint)
         for index in indices:
             sample = to_cuda(default_collate([dataset[index]]))
             for row in audit_sample(model, sample, dataset.metas[index], settings, args.stage):
-                rows.append(dict(series=series, raw_model_type='oa_hyp', checkpoint=str(checkpoint),
+                rows.append(dict(series=series, raw_model_type=args.model_type, checkpoint=str(checkpoint),
                                  visibility_downsample=args.visibility_downsample, **row))
         del model
     if {row['group'] for row in rows} != {'visible', 'occluded'}:

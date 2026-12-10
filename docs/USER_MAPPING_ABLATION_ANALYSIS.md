@@ -10,14 +10,14 @@
 
 | 原始 model_type | 分析配置 | 指定 ABC 编码 | CSV 原始 ABC 编码 |
 | --- | --- | --- | --- |
-| `range` | Base | 000 | 010 |
-| `oa_range` | Base+A | 100 | 110 |
-| `vis` | Base+B | 010 | 000 |
-| `range_hyp` | Base+C | 001 | 011 |
-| `oa` | Base+A+B | 110 | 100 |
-| `oa_full` | Base+A+C | 101 | 111 |
-| `hyp` | Base+B+C | 011 | 001 |
-| `oa_hyp` | Base+A+B+C | 111 | 101 |
+| `range` | Base | 000 | 010 |          base
+| `oa_range` | Base+A | 100 | 110 |     GOS
+| `vis` | Base+B | 010 | 000 |          BUS
+| `range_hyp` | Base+C | 001 | 011 |    DRF
+| `oa` | Base+A+B | 110 | 100 |         GOS+BUS
+| `oa_full` | Base+A+C | 101 | 111 |    GOS+DRF
+| `hyp` | Base+B+C | 011 | 001 |        BUS+DRF
+| `oa_hyp` | Base+A+B+C | 111 | 101 |   3个
 
 ## 计算与阅读方式
 

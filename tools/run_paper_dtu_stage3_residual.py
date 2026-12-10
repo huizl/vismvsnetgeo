@@ -9,6 +9,7 @@ import sys
 import numpy as np
 
 from paper_tables import ROOT, SERIES, write_csv
+from tools.paper_configs import BY_MODEL
 
 
 MODES = ('off', 'on')
@@ -18,6 +19,7 @@ OUTPUT = ROOT / 'outputs/first_batch_existing_weights/dtu_stage3_residual'
 
 def export_pair(args, series):
     options = json.loads(args.eval_args_json.read_text(encoding='utf-8'))
+    configuration = BY_MODEL[args.model_type].name
     for mode in MODES:
         folder = args.outdir / mode
         folder.mkdir(parents=True, exist_ok=True)
@@ -26,21 +28,21 @@ def export_pair(args, series):
                         encoding='utf-8')
         subprocess.run([
             sys.executable, str(ROOT / 'tools/visualize_paper_results.py'), 'export',
-            '--series', series, '--configs', 'Base+A+B+C', '--testpath', str(args.dtu_root.resolve()),
+            '--series', series, '--configs', configuration, '--testpath', str(args.dtu_root.resolve()),
             '--checkpoint_root', str(args.checkpoint_root.resolve()),
             '--selection', str(ROOT / 'tools/paper_dtu_window_test.json'),
             '--eval_args_json', str(path), '--outdir', str(folder), '--verify_mode', 'warn',
         ], check=True, cwd=ROOT)
 
 
-def sample_pairs(folders, sample):
+def sample_pairs(folders, sample, model_type='hyp'):
     key = f"{sample['scan']}_view{sample['view']:02d}_light{sample['light']}"
     paths = [folder / key for folder in folders]
     metadata = [json.loads((path / 'metadata.json').read_text(encoding='utf-8')) for path in paths]
     for mode, meta in zip(MODES, metadata):
         if (meta['raw_model_type'], meta['raw_csv_code'], meta['eval_args']['paper_stage3_residual']) != (
-                'hyp', '001', mode):
-            raise ValueError(f'{key}: expected hyp checkpoint with stage-three residual {mode}')
+                model_type, BY_MODEL[model_type].csv_code, mode):
+            raise ValueError(f'{key}: expected {model_type} checkpoint with stage-three residual {mode}')
     for field in ('checkpoint', 'scan', 'view', 'light', 'source_views', 'region_source_views', 'probe'):
         if metadata[0][field] != metadata[1][field]:
             raise ValueError(f'{key}: different {field}')
@@ -109,27 +111,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtu_root', type=Path)
     parser.add_argument('checkpoint_root', type=Path)
+    parser.add_argument('--model-type', default='hyp',
+                        choices=tuple(name for name, config in BY_MODEL.items()
+                                      if config.csv_code.endswith('1')))
     parser.add_argument('--series', choices=('all', *SERIES), default='all')
     parser.add_argument('--outdir', type=Path, default=OUTPUT)
     parser.add_argument('--eval_args_json', type=Path, default=ROOT / 'tools/paper_eval_args.example.json')
     parser.add_argument('--summarize_only', action='store_true')
     args = parser.parse_args()
     args.outdir = args.outdir.resolve()
+    configuration = BY_MODEL[args.model_type].name
     samples = json.loads((ROOT / 'tools/paper_dtu_window_test.json').read_text(encoding='utf-8'))
     per_scan, summary = [], []
     for series in SERIES if args.series == 'all' else (args.series,):
         if not args.summarize_only:
             export_pair(args, series)
-        folders = [args.outdir / mode / series / 'Base+A+B+C' for mode in MODES]
+        folders = [args.outdir / mode / series / configuration for mode in MODES]
         grouped = {}
         for sample in samples:
-            for region, group, data in sample_pairs(folders, sample):
+            for region, group, data in sample_pairs(folders, sample, args.model_type):
                 grouped.setdefault((region, group), []).append(data)
-                per_scan.append(dict(series=series, **sample, region=region, group=group,
+                per_scan.append(dict(series=series, raw_model_type=args.model_type, **sample, region=region, group=group,
                                      **summarize(data, group)))
         for (region, group), records in grouped.items():
             combined = tuple(np.concatenate(field) for field in zip(*records))
-            summary.append(dict(series=series, region=region, group=group, scans=len(records),
+            summary.append(dict(series=series, raw_model_type=args.model_type, region=region, group=group, scans=len(records),
                                 **summarize(combined, group)))
     write_csv(args.outdir / 'stage3_residual_per_scan.csv', per_scan)
     write_csv(args.outdir / 'stage3_residual_summary.csv', summary)

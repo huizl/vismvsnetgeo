@@ -13,15 +13,16 @@ import numpy as np
 
 from paper_tables import ROOT, SERIES, read_csv, write_csv
 from run_paper_dtu_fusion import NAMES, historical_protocol
+from tools.paper_configs import BY_MODEL
 
 
 DEFAULT_OUTPUT = ROOT / 'outputs/first_batch_existing_weights/dtu_runtime'
 SELECTION = ROOT / 'tools/paper_dtu_window_test.json'
 
 
-def summarize_runtime(rows):
+def summarize_runtime(rows, names=NAMES):
     summary = []
-    for config in NAMES:
+    for config in names:
         group = [row for row in rows if row['configuration'] == config]
         times = [row['forward_ms'] for row in group]
         if not times or not all(math.isfinite(t) and t > 0 for t in times):
@@ -40,10 +41,10 @@ def summarize_runtime(rows):
 def summarize_fusion(path, series, scans, protocols):
     rows = [row for row in read_csv(path) if row['series'] == series and row['scan'] in scans]
     keys = {(row['configuration'], row['scan']) for row in rows}
-    if len(rows) != len(keys) or keys != {(name, scan) for name in NAMES for scan in scans}:
+    if len(rows) != len(keys) or keys != {(name, scan) for name in protocols for scan in scans}:
         raise ValueError('Fusion CSV must contain one row per configuration and selected scan')
     summary = []
-    for config in NAMES:
+    for config in protocols:
         group = [row for row in rows if row['configuration'] == config]
         expected = protocols[config]
         if any((row['raw_model_type'], row['raw_csv_code']) != (expected['model_type'], expected['csv_code'])
@@ -124,11 +125,15 @@ def main():
     parser.add_argument('dtu_root', type=Path)
     parser.add_argument('checkpoint_root', type=Path)
     parser.add_argument('--series', choices=tuple(SERIES), default='View5')
+    parser.add_argument('--models', nargs='+', choices=tuple(BY_MODEL),
+                        help='Select and label results by actual model type')
     parser.add_argument('--warmup', type=int, default=10)
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--fusion_csv', type=Path, help='Optional previously recorded DTU fusion timings')
     parser.add_argument('--outdir', type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
+    if args.models and len(args.models) != len(set(args.models)):
+        parser.error('--models must not contain duplicates')
     if args.warmup < 1 or args.repeats < 1:
         parser.error('warmup and repeats must be positive')
 
@@ -167,7 +172,7 @@ def main():
         records.extend(benchmark(args, protocol, samples, inputs))
         torch.cuda.empty_cache()
     write_csv(output / 'runtime_per_view.csv', records)
-    write_csv(output / 'runtime_summary.csv', summarize_runtime(records))
+    write_csv(output / 'runtime_summary.csv', summarize_runtime(records, protocols))
     if fusion is not None:
         write_csv(output / 'fusion_runtime_summary.csv', fusion)
 

@@ -559,8 +559,8 @@ def render(args,series):
     groups={}
     layout = getattr(args, 'layout', 'paper')
     chosen = args.configs or (['Base', 'Base+A+B+C'] if layout == 'paper' else list(BY_NAME))
-    if layout == 'paper' and set(chosen) != {'Base', 'Base+A+B+C'}:
-        raise ValueError('Paper layout requires Base and Base+A+B+C; use --layout ablation for other configurations')
+    if layout == 'paper' and (len(chosen) != 2 or chosen[0] != 'Base' or chosen[1] == 'Base'):
+        raise ValueError('Paper layout requires Base followed by one comparison configuration')
     selections = None
     if args.selection:
         selections = {sample_id(sample_key(x)): x for x in json.loads(Path(args.selection).read_text(encoding='utf-8'))}
@@ -576,10 +576,10 @@ def render(args,series):
     for key,files in sorted(groups.items()):
         if 'Base' not in files: raise ValueError(f'{key}: Base missing')
         if layout == 'paper':
-            if 'Base+A+B+C' not in files: raise ValueError(f'{key}: complete model Base+A+B+C missing')
+            if chosen[1] not in files: raise ValueError(f'{key}: comparison {chosen[1]} missing')
             from tools.paper_qualitative import render_paper_sample
             scene_records.append(render_paper_sample(args, series, key, files,
-                                 selections.get(key) if selections is not None else None))
+                                 selections.get(key) if selections is not None else None, comparison=chosen[1]))
         else:
             if len(files)!=8 and not args.allow_partial: raise ValueError(f'{key}: missing configurations; use --allow_partial for diagnostics only')
             render_sample(args,series,key,files)

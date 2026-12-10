@@ -128,6 +128,9 @@ def select_from_dtu(args, series):
     from tools.eval_region_metrics_dtu_yao import geometry_region_maps, read_dtu_depth, percentile_mask
     from tools.visualize_paper_results import load_series, sample_key, write_csv
     per_image, summaries = load_series(args.eval_root, series)
+    names = getattr(args, 'configs', None) or NAMES
+    if len(names) != 2 or names[0] != 'Base' or names[1] == 'Base':
+        raise ValueError('Scene selection requires Base followed by one comparison configuration')
     protocol = summaries['Base']['full']
     overrides = json.loads(Path(args.eval_args_json).read_text()) if args.eval_args_json else {}
     dataset = MVSDataset(args.testpath, args.testlist, 'test', int(protocol['eval_nviews']))
@@ -153,7 +156,7 @@ def select_from_dtu(args, series):
             raise ValueError(f'{key}: large-disparity mask differs from original CSV')
         arrays = {'gt': gt, 'valid': valid, 'mask_large_disparity': large, 'disparity': geom['disparity']}
         base_abs = float(per_image['Base'][(*key,'full')]['abs'])
-        full_abs = float(per_image['Base+A+B+C'][(*key,'full')]['abs'])
+        full_abs = float(per_image[names[1]][(*key,'full')]['abs'])
         records.append(dict(scan=scan, view=ref, light=light,
                             **scene_descriptor(arrays, geom['source_occluded'].sum(axis=0)),
                             base_abs=base_abs, full_model_abs=full_abs,
@@ -215,30 +218,33 @@ def scene_metric_rows(arrays, name, key, masks, gain):
     return result
 
 
-def render_paper_sample(args, series, key, files, selection=None):
+def render_paper_sample(args, series, key, files, selection=None, comparison=NAMES[1]):
     from tools.visualize_paper_results import REGIONS, add_deltas, write_csv, save_figure
+    names = ('Base', comparison)
     arrays, metadata = {}, {}
-    for name in NAMES:
+    for name in names:
         with np.load(files[name]/'arrays.npz', allow_pickle=False) as loaded:
             arrays[name] = dict(loaded)
         metadata[name] = json.loads((files[name]/'metadata.json').read_text(encoding='utf-8'))
         if metadata[name]['analysis_config'] != name:
             raise ValueError(f'{key}: folder and analysis configuration differ')
-    base, full = (arrays[n] for n in NAMES)
+    model_labels = {name: metadata[name].get('raw_model_type', name) for name in names}
+    base_label, comparison_label = (model_labels[name] for name in names)
+    base, full = (arrays[name] for name in names)
     for field in ('rgb', 'gt', 'valid', 'disparity', 'occlusion_ratio', *('mask_'+r for r in REGIONS)):
         if not np.array_equal(base[field], full[field], equal_nan=True):
             raise ValueError(f'{key}: unaligned Base/full model {field}')
     valid = base['valid'].astype(bool)
     if not valid.any() or not np.isfinite(base['gt'][valid]).all():
         raise ValueError('No finite valid GT')
-    for name in NAMES:
+    for name in names:
         if arrays[name]['pred'].shape != valid.shape or not np.isfinite(arrays[name]['pred'][valid]).all():
             raise ValueError(f'{key}/{name}: invalid prediction')
         for region in REGIONS:
             if (arrays[name]['mask_'+region].astype(bool) & ~valid).any():
                 raise ValueError('Region contains invalid GT pixels')
     count = occlusion_count(base, metadata['Base'])
-    if not np.array_equal(count, occlusion_count(full, metadata[NAMES[1]])):
+    if not np.array_equal(count, occlusion_count(full, metadata[comparison])):
         raise ValueError('Base/full model source-occlusion counts differ')
     large = base['mask_large_disparity'].astype(bool) & valid
     any_occ, complex_occ = (count >= 1) & valid, (count >= 2) & valid
@@ -258,8 +264,8 @@ def render_paper_sample(args, series, key, files, selection=None):
     eligible = category_scores(description)
     if any(c != 'mixed_other' and c not in eligible for c in categories):
         raise ValueError(f'{key}: category does not meet the recorded GT criteria')
-    errors = {n: np.abs(arrays[n]['pred']-base['gt']) for n in NAMES}
-    gain = errors['Base']-errors[NAMES[1]]
+    errors = {name: np.abs(arrays[name]['pred']-base['gt']) for name in names}
+    gain = errors['Base']-errors[comparison]
     lo, hi = float(base['gt'][valid].min()), float(base['gt'][valid].max())
     if lo == hi:
         lo, hi = lo-.5, hi+.5
@@ -273,11 +279,11 @@ def render_paper_sample(args, series, key, files, selection=None):
         ('source_occlusion_ratio', 'Source occlusion ratio', rgba(base['occlusion_ratio'],valid,'viridis',Normalize(0,1)), 'viridis',Normalize(0,1),'Occluded / comparable sources'),
         ('difficulty_overlay', 'Red: disparity; green: occlusion; yellow: both',
          overlay_rgb(base['rgb'],large,complex_occ,getattr(args,'overlay_alpha',.70)),None,None,None),
-        ('base_depth', 'Base depth', rgba(base['pred'],valid,'turbo',depth_norm),'turbo',depth_norm,'Depth (mm)'),
-        ('full_model_depth', 'Base+A+B+C depth', rgba(full['pred'],valid,'turbo',depth_norm),'turbo',depth_norm,'Depth (mm)'),
-        ('base_abs_error', 'Base absolute error', yellow_contours(rgba(errors['Base'],valid,'magma',error_norm),large,complex_occ),'magma',error_norm,'Absolute error (mm)'),
-        ('full_model_abs_error', 'Base+A+B+C absolute error', yellow_contours(rgba(errors[NAMES[1]],valid,'magma',error_norm),large,complex_occ),'magma',error_norm,'Absolute error (mm)'),
-        ('error_gain', 'Error reduction: red better / blue worse', yellow_contours(rgba(gain,valid,'RdBu_r',gain_norm),large,complex_occ),'RdBu_r',gain_norm,'Base error - ABC error (mm)'),
+        ('base_depth', f'{base_label} depth', rgba(base['pred'],valid,'turbo',depth_norm),'turbo',depth_norm,'Depth (mm)'),
+        ('full_model_depth', f'{comparison_label} depth', rgba(full['pred'],valid,'turbo',depth_norm),'turbo',depth_norm,'Depth (mm)'),
+        ('base_abs_error', f'{base_label} absolute error', yellow_contours(rgba(errors['Base'],valid,'magma',error_norm),large,complex_occ),'magma',error_norm,'Absolute error (mm)'),
+        ('full_model_abs_error', f'{comparison_label} absolute error', yellow_contours(rgba(errors[comparison],valid,'magma',error_norm),large,complex_occ),'magma',error_norm,'Absolute error (mm)'),
+        ('error_gain', 'Error reduction: red better / blue worse', yellow_contours(rgba(gain,valid,'RdBu_r',gain_norm),large,complex_occ),'RdBu_r',gain_norm,f'{base_label} error - {comparison_label} error (mm)'),
         ('occluded_any_mask', 'Occluded in >=1 source view', binary_rgba(any_occ),None,None,None),
         ('occluded_ge2_mask', 'Occluded in >=2 source views', binary_rgba(complex_occ),None,None,None),
         ('large_disparity_mask', 'Large disparity mask', binary_rgba(large),None,None,None),
@@ -285,10 +291,11 @@ def render_paper_sample(args, series, key, files, selection=None):
         ('large_disp_and_occluded_ge2_mask', 'Large disparity & >=2 occluded views', binary_rgba(large&complex_occ),None,None,None)]
     masks = {r: base['mask_'+r].astype(bool)&valid for r in REGIONS}
     masks.update(occluded_ge2=complex_occ, large_disp_and_occluded_ge2=large&complex_occ)
-    rows = [r for n in NAMES for r in scene_metric_rows(arrays[n],n,key,masks,gain)]
+    rows = [dict(row, raw_model_type=model_labels[name]) for name in names
+            for row in scene_metric_rows(arrays[name],name,key,masks,gain)]
     add_deltas(rows)
     reproduction = {}
-    for name in NAMES:
+    for name in names:
         status = files[name].parent/'exported_metrics'/'reproduction_status.json'
         reproduction[name] = json.loads(status.read_text()) if status.is_file() else {'status':'not checked'}
 
@@ -296,7 +303,7 @@ def render_paper_sample(args, series, key, files, selection=None):
         _,title,raster,_,_,_ = panel
         ax.imshow(raster,interpolation='nearest'); ax.set_title(title,fontsize=9); ax.axis('off')
 
-    for name, depth_index, error_index in ((NAMES[0],5,7),(NAMES[1],6,8)):
+    for name, depth_index, error_index in (('Base',5,7),(comparison,6,8)):
         folder = Path(args.outdir)/series/name/key/'figures'/'scenes'
         folder.mkdir(parents=True,exist_ok=True)
         for index in (depth_index,error_index):
@@ -315,7 +322,7 @@ def render_paper_sample(args, series, key, files, selection=None):
                              'title_pdf':'panels/with_title/'+panel[0]+'.pdf'})
         fig,axes = plt.subplots(3,5,figsize=(22,12),layout='constrained')
         for ax,panel in zip(axes.flat,panels): draw_panel(ax,panel)
-        fig.suptitle(f'{key} | {CATEGORY_LABELS[category]} | Base vs Base+A+B+C',fontsize=13)
+        fig.suptitle(f'{key} | {CATEGORY_LABELS[category]} | {base_label} vs {comparison_label}',fontsize=13)
         fig.legend(handles=[Patch(color=c,label=t) for c,t in
                     (('#ff0000','Disparity only (RGB overlay)'),('#00ff00','>=2 occluded views only (RGB overlay)'),
                      ('#ffff00','Intersection (RGB overlay)'),('#ffff00','GT difficulty contours (error maps)'))],
@@ -323,10 +330,11 @@ def render_paper_sample(args, series, key, files, selection=None):
         fig.get_layout_engine().set(rect=(0,.06,1,.94))
         save_figure(fig,out/'overview_3x5')
         write_csv(out/'region_metrics.csv',rows)
-        settings = {'schema_version':3,'sample':key,'analysis_configs':list(NAMES),'scene_category':category,
+        settings = {'schema_version':3,'sample':key,'analysis_configs':list(names),
+                    'model_types':model_labels,'scene_category':category,
                     'scene_geometry':description,'depth_min_mm':lo,'depth_max_mm':hi,
                     'error_max_mm':args.error_max,'gain_max_mm':args.gain_max,'disparity_max_px':disp_max,
-                    'gain_definition':'abs(Base-GT) - abs(Base+A+B+C-GT)',
+                    'gain_definition':f'abs({base_label}-GT) - abs({comparison_label}-GT)',
                     'gain_colors':{'positive':'red','negative':'blue','zero':'white'},
                     'yellow_contours':'fixed GT large disparity and >=2 occluded source views',
                     'occluded_ge2_definition':'source occlusion count >= 2, not majority fraction',
@@ -340,10 +348,10 @@ def render_paper_sample(args, series, key, files, selection=None):
                         overlay_colors={'large_disparity_only':'#ff0000',
                                         'occluded_ge2_only':'#00ff00','intersection':'#ffff00'})
         (out/'display_settings.json').write_text(json.dumps(settings,indent=2,ensure_ascii=False),encoding='utf-8')
-        caption = (f'{key}: {CATEGORY_LABELS[category]}. Base and Base+A+B+C use the same GT and source views.\n'
+        caption = (f'{key}: {CATEGORY_LABELS[category]}. {base_label} and {comparison_label} use the same GT and source views.\n'
                    f'Depth colors: {lo:.3f}-{hi:.3f} mm; absolute-error colors: 0-{args.error_max:g} mm; '
                    f'error-reduction colors: {-args.gain_max:g} to {args.gain_max:g} mm.\n'
-                   'Error reduction = abs(Base-GT) - abs(Base+A+B+C-GT): red means improvement, '
+                   f'Error reduction = abs({base_label}-GT) - abs({comparison_label}-GT): red means improvement, '
                    'blue means degradation, white means zero. Yellow error-map contours denote fixed GT '
                    'large-disparity and >=2-source occlusion regions.\n'
                    'No colorbars or axis ticks are drawn. Display clipping never changes numeric metrics.\n')
@@ -353,7 +361,7 @@ def render_paper_sample(args, series, key, files, selection=None):
                         'A selected improvement example is not a representative estimate of the test set.\n')
         (out/'figure_caption.txt').write_text(caption,encoding='utf-8')
         np.savez_compressed(out/'comparison_arrays.npz',valid=valid,base_error=errors['Base'],
-                            full_model_error=errors[NAMES[1]],error_gain=gain,occluded_count=count,
+                            full_model_error=errors[comparison],error_gain=gain,occluded_count=count,
                             large_disparity_mask=large,occluded_any_mask=any_occ,occluded_ge2_mask=complex_occ)
         print(f'{series}/{category}/{key}: full-scene overview + 15 separate panels + regional metrics -> {out}',flush=True)
     return {'sample':key,'scene_categories':categories,**description}

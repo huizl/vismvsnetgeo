@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from paper_tables import ROOT, SERIES, load_series, read_csv, write_csv
-from tools.paper_configs import BY_NAME
+from tools.paper_configs import BY_MODEL, BY_NAME
 
 
 NAMES = ('Base', 'Base+B', 'Base+A+B+C')
@@ -120,12 +120,17 @@ def write_ply(path, points):
 def historical_protocol(args, options):
     _, summaries = load_series(ROOT / 'eval', args.series, validation=args.split == 'val')
     result = {}
-    for name in NAMES:
-        row = summaries[name]['full']
+    models = getattr(args, 'models', None)
+    configurations = ({name: BY_MODEL[name] for name in models} if models else
+                      {name: BY_NAME[name] for name in NAMES})
+    for name, config in configurations.items():
+        row = summaries[config.name]['full']
         checkpoint = Path(row['checkpoint'])
         values = {key: float(row[key]) for key in
                   ('range_sigma_scale', 'range_min_scale', 'range_max_scale', 'hypothesis_residual_scale')}
-        result[name] = dict(vars(BY_NAME[name]), **values, options=options,
+        identity = (dict(name=name, model_type=config.model_type, csv_code=config.csv_code)
+                    if models else vars(config))
+        result[name] = dict(identity, **values, options=options,
                             checkpoint=str((args.checkpoint_root / checkpoint.parent.name / checkpoint.name).resolve()),
                             eval_nviews=int(row['eval_nviews']), light=int(row['light']))
     return result
@@ -235,7 +240,10 @@ def score_existing_clouds(args, report):
     if not set(args.scans) <= set(protocol['scans']):
         raise ValueError(f'Requested scans are missing from {protocol_path}')
     rows = [row for row in read_csv(report / 'pointcloud_per_scan.csv') if row['scan'] in args.scans]
-    expected_pairs = {(name, scan) for name in NAMES for scan in args.scans}
+    names = args.models or NAMES
+    if set(names) != set(protocol['configurations']):
+        raise ValueError(f'Cached fusion used a different model selection: {protocol_path}')
+    expected_pairs = {(name, scan) for name in names for scan in args.scans}
     if len(rows) != len(expected_pairs) or {(row['configuration'], row['scan']) for row in rows} != expected_pairs:
         raise ValueError(f'Missing or duplicate cached point-cloud results: {report}')
 
@@ -268,6 +276,8 @@ def main():
     parser.add_argument('--split', choices=('val', 'test'), default='val')
     parser.add_argument('--scans', nargs='+')
     parser.add_argument('--series', choices=tuple(SERIES), default='View5')
+    parser.add_argument('--models', nargs='+', choices=tuple(BY_MODEL),
+                        help='Select and label results by actual model type')
     parser.add_argument('--evaluator', type=Path, help='Path to DTUeval-python eval.py')
     parser.add_argument('--dtu_eval_root', type=Path, help='Directory containing ObsMask/ and Points/')
     parser.add_argument('--outdir', type=Path, default=ROOT / 'outputs/first_batch_existing_weights/dtu_fusion')
@@ -281,6 +291,8 @@ def main():
     modes.add_argument('--fusion_only', action='store_true', help='Reuse already exported depth maps')
     modes.add_argument('--score_only', action='store_true', help='Score existing PLYs without inference or fusion')
     args = parser.parse_args()
+    if args.models and len(args.models) != len(set(args.models)):
+        parser.error('--models must not contain duplicates')
     args.scans = args.scans or PILOT_SCANS[args.split]
     allowed = (ROOT / 'lists/dtu' / f'{args.split}.txt').read_text().split()
     if len(set(args.scans)) != len(args.scans) or not set(args.scans) <= set(allowed):

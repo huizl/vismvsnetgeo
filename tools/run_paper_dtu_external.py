@@ -126,7 +126,7 @@ def align_depth(depth, source_k, target_k, shape):
     return np.where(valid, aligned, 0).reshape(shape).astype(np.float32)
 
 
-def region_metrics(args, views, reference_folders, output, destination, options):
+def region_metrics(args, views, reference_folders, output, destination, options, *, save_aligned=True):
     import cv2
     from PIL import Image
     from tools.eval_region_metrics_dtu_yao import (
@@ -135,7 +135,8 @@ def region_metrics(args, views, reference_folders, output, destination, options)
 
     dtu_root = str(args.dtu_root.resolve())
     aligned_folder = destination / 'depth'
-    aligned_folder.mkdir(exist_ok=True)
+    if save_aligned:
+        aligned_folder.mkdir(exist_ok=True)
     errors = {region: {name: [] for name in (*NAMES, 'GoMVS')} for region in REGIONS}
     counts = dict.fromkeys(REGIONS, 0)
     view_rows = []
@@ -149,7 +150,8 @@ def region_metrics(args, views, reference_folders, output, destination, options)
         if raw.ndim != 2 or scale != 1:
             raise ValueError(f'{args.scan}/{ref}: expected a single-channel depth PFM in camera millimetres')
         aligned = align_depth(raw, external_k, k, native.shape)
-        np.savez_compressed(aligned_folder / f'{stem}.npz', depth=aligned, intrinsics=k, extrinsics=extrinsics)
+        if save_aligned:
+            np.savez_compressed(aligned_folder / f'{stem}.npz', depth=aligned, intrinsics=k, extrinsics=extrinsics)
         depth_maps = {NAMES[0]: native, 'GoMVS': aligned}
         for name in NAMES[1:]:
             depth, other_k, other_extrinsics = load_depth(reference_folders[name], ref)
@@ -184,7 +186,8 @@ def region_metrics(args, views, reference_folders, output, destination, options)
                                   external_width=raw.shape[1], external_height=raw.shape[0]))
             for name, pred in predictions.items():
                 errors[region][name].append(np.abs(pred[shared_region] - gt[shared_region]))
-    json_write(aligned_folder / 'views.json', [dict(view=ref, sources=sources) for ref, sources in views.items()])
+    if save_aligned:
+        json_write(aligned_folder / 'views.json', [dict(view=ref, sources=sources) for ref, sources in views.items()])
     rows = []
     for region, by_model in errors.items():
         for name, chunks in by_model.items():
