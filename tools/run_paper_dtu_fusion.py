@@ -172,10 +172,10 @@ def export_depths(args, folder, protocol, scanlist):
             np.savez_compressed(scan_dir / f'{ref:08d}.npz', depth=depth.astype(np.float32),
                                 intrinsics=k, extrinsics=extrinsics)
             records[scan].append(dict(view=ref, sources=sources))
+            if idx + 1 == len(dataset.metas) or dataset.metas[idx + 1][0] != scan:
+                (scan_dir / 'views.json').write_text(json.dumps(records[scan], indent=2) + '\n', encoding='utf-8')
             if (idx + 1) % 25 == 0:
                 print(f"{protocol['model_type']}: exported {idx + 1}/{len(dataset)} depth maps", flush=True)
-    for scan, views in records.items():
-        (folder / scan / 'views.json').write_text(json.dumps(views, indent=2) + '\n', encoding='utf-8')
 
 
 def fuse_scan(depth_dir, ply_path, args):
@@ -269,12 +269,49 @@ def score_existing_clouds(args, report):
     print(f'Point-cloud scores written to {report / "pointcloud_scores.csv"}')
 
 
+def export_missing_depths(args, depth_dir, protocol, depth_protocol, scanlist):
+    manifest = depth_dir / 'protocol.json'
+    if manifest.is_file():
+        cached = json.loads(manifest.read_text(encoding='utf-8'))
+        if cached != depth_protocol:
+            raise ValueError(f'{depth_dir}: cached depth protocol differs from requested protocol')
+    else:
+        if depth_dir.exists() and any(depth_dir.iterdir()):
+            raise ValueError(f'{depth_dir}: existing depths lack a protocol. Use a separate output directory.')
+        depth_dir.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps(depth_protocol, indent=2) + '\n', encoding='utf-8')
+
+    pending = []
+    for scan in args.scans:
+        folder = depth_dir / scan
+        views_file = folder / 'views.json'
+        if views_file.is_file():
+            views = json.loads(views_file.read_text(encoding='utf-8'))
+            references = [row['view'] for row in views]
+            if (len(references) == len(set(references)) == 49
+                    and set(references) == set(range(49))
+                    and all((folder / f'{ref:08d}.npz').is_file() for ref in references)):
+                continue
+        pending.append(scan)
+
+    if not pending:
+        print(f'{depth_dir.name}: already exported all {len(args.scans)} scans', flush=True)
+        return
+    if not Path(protocol['checkpoint']).is_file():
+        raise FileNotFoundError(protocol['checkpoint'])
+    pending_list = depth_dir / scanlist.name
+    pending_list.write_text('\n'.join(pending) + '\n', encoding='ascii')
+    print(f'{depth_dir.name}: exporting {len(pending)} missing or incomplete scans', flush=True)
+    export_depths(SimpleNamespace(**{**vars(args), 'scans': pending}), depth_dir, protocol, pending_list)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('dtu_root', type=Path, nargs='?')
     parser.add_argument('checkpoint_root', type=Path, nargs='?')
     parser.add_argument('--split', choices=('val', 'test'), default='val')
     parser.add_argument('--scans', nargs='+')
+    parser.add_argument('--all-scans', action='store_true', help='Use every scan in the selected split')
     parser.add_argument('--series', choices=tuple(SERIES), default='View5')
     parser.add_argument('--models', nargs='+', choices=tuple(BY_MODEL),
                         help='Select and label results by actual model type')
@@ -288,20 +325,23 @@ def main():
                         help='Device for geometric point-cloud fusion (default: cpu)')
     parser.add_argument('--num_workers', type=int, default=2)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--export-only', action='store_true', help='Export missing depths and skip point-cloud fusion')
     modes.add_argument('--fusion_only', action='store_true', help='Reuse already exported depth maps')
     modes.add_argument('--score_only', action='store_true', help='Score existing PLYs without inference or fusion')
     args = parser.parse_args()
     if args.models and len(args.models) != len(set(args.models)):
         parser.error('--models must not contain duplicates')
-    args.scans = args.scans or PILOT_SCANS[args.split]
+    if args.all_scans and args.scans:
+        parser.error('--all-scans and --scans cannot be combined')
     allowed = (ROOT / 'lists/dtu' / f'{args.split}.txt').read_text().split()
+    args.scans = allowed if args.all_scans else (args.scans or PILOT_SCANS[args.split])
     if len(set(args.scans)) != len(args.scans) or not set(args.scans) <= set(allowed):
         parser.error('scans must be unique members of the selected split')
     if bool(args.evaluator) != bool(args.dtu_eval_root):
         parser.error('provide both --evaluator and --dtu_eval_root to evaluate point clouds')
     if args.score_only and not args.evaluator:
         parser.error('--score_only requires --evaluator and --dtu_eval_root')
-    if not args.score_only:
+    if not (args.score_only or args.export_only):
         try:
             fusion_backend(args.fusion_device)
         except RuntimeError as error:
@@ -335,7 +375,7 @@ def main():
     scanlist.write_text('\n'.join(args.scans) + '\n', encoding='ascii')
     options = json.loads((ROOT / 'tools/paper_eval_args.example.json').read_text(encoding='utf-8'))
     protocols = historical_protocol(args, options)
-    if not args.fusion_only:
+    if not (args.fusion_only or args.export_only):
         missing = [p['checkpoint'] for p in protocols.values() if not Path(p['checkpoint']).is_file()]
         if missing:
             parser.error('missing checkpoint files: ' + ', '.join(missing))
@@ -345,13 +385,17 @@ def main():
                     min_consistent_source_views=args.min_consistent, configurations=protocols,
                     evaluator=str(args.evaluator) if args.evaluator else None,
                     evaluator_sha256=sha256(args.evaluator.read_bytes()).hexdigest() if args.evaluator else None)
-    report.mkdir(exist_ok=True)
-    (report / 'protocol.json').write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+    if not args.export_only:
+        report.mkdir(exist_ok=True)
+        (report / 'protocol.json').write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
     rows = []
     for name, protocol in protocols.items():
         depth_dir = out / 'depth' / name
         manifest = depth_dir / 'protocol.json'
         depth_protocol = dict(dtu_root=str(args.dtu_root.resolve()), **protocol)
+        if args.export_only:
+            export_missing_depths(args, depth_dir, protocol, depth_protocol, scanlist)
+            continue
         if args.fusion_only:
             if json.loads(manifest.read_text(encoding='utf-8')) != depth_protocol:
                 raise ValueError(f'{name}: cached depth protocol differs from requested protocol')
@@ -368,8 +412,13 @@ def main():
             rows.append(dict(series=args.series, scan=scan, configuration=name,
                              raw_model_type=protocol['model_type'], raw_csv_code=protocol['csv_code'], **metrics))
             print(f'{name} {scan}: retained {metrics["retention"]:.2%}', flush=True)
-    write_csv(report / 'pointcloud_per_scan.csv', rows)
-    print(f'Point-cloud results written to {report}')
+    if args.export_only:
+        depth_protocol_path = out / 'depth_protocol.json'
+        depth_protocol_path.write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+        print(f'Depth export protocol written to {depth_protocol_path}')
+    else:
+        write_csv(report / 'pointcloud_per_scan.csv', rows)
+        print(f'Point-cloud results written to {report}')
 
 
 if __name__ == '__main__':
