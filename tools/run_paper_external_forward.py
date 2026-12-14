@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMING_SAMPLES = ROOT / 'tools/paper_dtu_window_test.json'
+UCS_SETTINGS = dict(stage_configs=[64, 32, 8], lamb=1.5)
 
 
 def read_json(path):
@@ -36,7 +38,7 @@ def ucs_adapter(args):
 
     dataset = MVSTestSet(root_dir=str(args.input), data_list=str(args.input / 'scans.txt'),
                          max_h=512, max_w=640, num_views=4)
-    model = UCSNet(stage_configs=[64, 32, 8], lamb=1.5)
+    model = UCSNet(**UCS_SETTINGS)
 
     def sample(batch):
         scan = batch['scene_name'][0]
@@ -47,8 +49,7 @@ def ucs_adapter(args):
         gpu = dict2cuda(batch)
         return gpu['imgs'], gpu['proj_matrices'], gpu['depth_values']
 
-    settings = dict(stage_configs=[64, 32, 8], lamb=1.5)
-    return dataset, model, sample, inputs, lambda output: output['stage3']['depth'], write_pfm, settings
+    return dataset, model, sample, inputs, lambda output: output['stage3']['depth'], write_pfm, UCS_SETTINGS
 
 
 def snow_adapter(args):
@@ -112,13 +113,16 @@ def staged_pairs(root, scans):
     return pairs
 
 
-def save_prediction(args, scan, ref, array, camera, write_pfm):
+def prediction_paths(args, scan, ref):
     folder = args.output / scan
     stem = f'{ref:08d}'
     if args.model == 'UCS-Net':
-        pfm, cam = folder / 'depth' / f'dep_{stem}_3.pfm', folder / 'cam' / f'cam_{stem}.txt'
-    else:
-        pfm, cam = folder / 'depth_est' / f'{stem}.pfm', folder / 'cams' / f'{stem}_cam.txt'
+        return folder / 'depth' / f'dep_{stem}_3.pfm', folder / 'cam' / f'cam_{stem}.txt'
+    return folder / 'depth_est' / f'{stem}.pfm', folder / 'cams' / f'{stem}_cam.txt'
+
+
+def save_prediction(args, scan, ref, array, camera, write_pfm):
+    pfm, cam = prediction_paths(args, scan, ref)
     pfm.parent.mkdir(parents=True, exist_ok=True)
     cam.parent.mkdir(parents=True, exist_ok=True)
     write_pfm(str(pfm), np.ascontiguousarray(array, dtype=np.float32))
@@ -154,6 +158,52 @@ def measure(torch, infer, samples):
     return rows
 
 
+def repository_revision(repo, supplied):
+    revision = supplied
+    if revision is None:
+        command = ['git', '-C', str(repo), 'rev-parse', 'HEAD']
+        try:
+            revision = subprocess.check_output(command, stderr=subprocess.PIPE,
+                                               universal_newlines=True).strip()
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f'{error.stderr.strip()}\n'
+                             'Verify the upstream checkout and supply its full SHA with --repo-revision.') from error
+    if re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', revision) is None:
+        raise ValueError('--repo-revision must be a full Git commit SHA.')
+    return revision.lower()
+
+
+def verify_exports(args, pairs, timing):
+    for scan, ref in pairs:
+        for path in prediction_paths(args, scan, ref):
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f'Missing or empty exported file: {path}')
+    with (args.output / 'runtime_per_view.csv').open(encoding='utf-8-sig', newline='') as file:
+        rows = list(csv.DictReader(file))
+    expected = {(scan, ref, spec['light'], repeat) for (scan, ref), spec in timing.items()
+                for repeat in range(1, 4)}
+    keys = [(r['scan'], int(r['view']), int(r['light']), int(r['repeat'])) for r in rows]
+    values = np.array([[float(r['forward_ms']), float(r['peak_allocated_mib'])] for r in rows])
+    if not expected or len(keys) != len(expected) or set(keys) != expected:
+        raise ValueError('Timing CSV must contain exactly the three recorded repeats of each selected reference.')
+    if not (np.isfinite(values) & (values > 0)).all():
+        raise ValueError('Timing CSV contains an invalid latency or memory measurement.')
+
+
+def write_protocol(args, setup, pairs, timing, revision, model_options, torch):
+    details = dict(
+        model=args.model, repo=str(args.repo), revision=revision,
+        checkpoint=str(args.checkpoint), checkpoint_sha256=checkpoint_hash(args.checkpoint),
+        checkpoint_settings=model_options, input_protocol=setup,
+        gpu=torch.cuda.get_device_name(0), pytorch=torch.__version__, cuda=torch.version.cuda,
+        cudnn=torch.backends.cudnn.version(), dtype='float32', autocast=False, tf32=False,
+        cudnn_benchmark=False, warmup=10, repeats=3, image_tensor_shape=[1, 5, 3, 512, 640],
+        samples=[{**spec, 'sources': pairs[key]} for key, spec in timing.items()],
+        measurement='CUDA events around model forward; input transfer and data loading excluded',
+    )
+    (args.output / 'runtime_protocol.json').write_text(json.dumps(details, indent=2) + '\n', encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model', choices=('UCS-Net', 'SnowMVSNet'))
@@ -162,28 +212,49 @@ def main():
     parser.add_argument('--input', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--snow-options', type=Path, help='JSON list of the official SnowMVSNet checkpoint flags.')
+    parser.add_argument('--repo-revision', help='Verified full commit SHA if the upstream .git directory is unavailable.')
+    parser.add_argument('--recover-protocol', action='store_true',
+                        help='Write the missing protocol for complete UCS-Net predictions and timings from this GPU.')
     args = parser.parse_args()
+    if args.recover_protocol and args.model != 'UCS-Net':
+        parser.error('--recover-protocol currently supports UCS-Net only.')
     if args.model == 'SnowMVSNet' and args.snow_options is None:
         parser.error('Supply the flags for the released SnowMVSNet checkpoint via --snow-options.')
     for attr in ('repo', 'checkpoint', 'input', 'output'):
         setattr(args, attr, getattr(args, attr).resolve())
     if not args.checkpoint.is_file():
         raise FileNotFoundError(args.checkpoint)
+    try:
+        revision = repository_revision(args.repo, args.repo_revision)
+    except ValueError as error:
+        parser.error(str(error))
     setup = read_json(args.input / 'input_protocol.json')
     if (setup['light'], setup['inference_views'], setup['image_wh']) != (3, 5, [640, 512]):
         raise ValueError('This benchmark expects five views, lighting 3, and 640 x 512 input.')
     pairs = staged_pairs(args.input, setup['scans'])
+    timing = {(s['scan'], s['view']): s for s in read_json(TIMING_SAMPLES) if s['scan'] in setup['scans']}
+
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        parser.error('Expose one CUDA GPU. For recovery, use the same device and Python environment as the run.')
+    if args.recover_protocol:
+        verify_exports(args, pairs, timing)
+        path = args.output / 'runtime_protocol.json'
+        if path.exists():
+            parser.error(f'{path} already exists.')
+        write_protocol(args, setup, pairs, timing, revision, UCS_SETTINGS, torch)
+        print(f'UCS-Net: recovered {path} from {len(pairs)} predictions and {3 * len(timing)} timings.')
+        return
+
     poses = {
         key: np.loadtxt(args.input / key[0] / 'cams' / f'{key[1]:08d}_cam.txt',
                         skiprows=1, max_rows=4)
         for key in pairs
     }
 
-    import torch
     from torch.utils.data import DataLoader
 
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-        parser.error('Expose one CUDA GPU for inference and matched timings.')
     sys.path.insert(0, str(args.repo))
     adapter = ucs_adapter if args.model == 'UCS-Net' else snow_adapter
     dataset, model, sample, to_gpu, get_depth, write_pfm, model_options = adapter(args)
@@ -197,7 +268,6 @@ def main():
     model = model.float().cuda().eval()
 
     args.output.mkdir(parents=True, exist_ok=True)
-    timing = {(s['scan'], s['view']): s for s in read_json(TIMING_SAMPLES) if s['scan'] in setup['scans']}
     timed, seen = {}, set()
     with torch.inference_mode():
         for batch in DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0):
@@ -230,19 +300,7 @@ def main():
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    details = dict(
-        model=args.model, repo=str(args.repo),
-        revision=subprocess.check_output(['git', '-C', str(args.repo), 'rev-parse', 'HEAD'],
-                                         universal_newlines=True).strip(),
-        checkpoint=str(args.checkpoint), checkpoint_sha256=checkpoint_hash(args.checkpoint),
-        checkpoint_settings=model_options, input_protocol=setup,
-        gpu=torch.cuda.get_device_name(0), pytorch=torch.__version__, cuda=torch.version.cuda,
-        cudnn=torch.backends.cudnn.version(), dtype='float32', autocast=False, tf32=False,
-        cudnn_benchmark=False, warmup=10, repeats=3, image_tensor_shape=[1, 5, 3, 512, 640],
-        samples=[{**spec, 'sources': pairs[key]} for key, spec in timing.items()],
-        measurement='CUDA events around model forward; input transfer and data loading excluded',
-    )
-    (args.output / 'runtime_protocol.json').write_text(json.dumps(details, indent=2) + '\n', encoding='utf-8')
+    write_protocol(args, setup, pairs, timing, revision, model_options, torch)
     print(f'{args.model}: exported predictions and same-protocol CUDA timings.')
 
 
