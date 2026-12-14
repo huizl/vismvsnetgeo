@@ -232,6 +232,7 @@ def geometry_region_maps(datapath, scan, ref_view, src_views, depth,
     xyz_ref_h = np.vstack((xyz_ref, np.ones((1, xyz_ref.shape[1]), dtype=np.float32)))
 
     max_disparity = np.zeros(height * width, dtype=np.float32)
+    max_comparable_disparity = np.zeros((height, width), dtype=np.float32)
     occluded_count = np.zeros(height * width, dtype=np.uint16)
     comparable_count = np.zeros(height * width, dtype=np.uint16)
     source_visible, source_occluded, source_supervised = [], [], []
@@ -272,6 +273,8 @@ def geometry_region_maps(datapath, scan, ref_view, src_views, depth,
             borderMode=cv2.BORDER_CONSTANT, borderValue=0,
         ).astype(bool)
         comparable = in_bounds & sampled_mask & np.isfinite(sampled_depth) & (sampled_depth > 0.0)
+        np.maximum(max_comparable_disparity, displacement.reshape(height, width),
+                   out=max_comparable_disparity, where=comparable)
         tolerance = np.maximum(occ_abs_tol, occ_rel_tol * sampled_depth)
         occluded = comparable & (projected_depth > sampled_depth + tolerance)
         visible = comparable & (np.abs(projected_depth - sampled_depth) <= tolerance)
@@ -293,6 +296,7 @@ def geometry_region_maps(datapath, scan, ref_view, src_views, depth,
     occluded_majority = comparable & (2 * occluded_count >= comparable_count)
     return {
         "disparity": max_disparity.reshape(height, width),
+        "comparable_disparity": max_comparable_disparity,
         "occlusion_ratio": occlusion_ratio,
         "occluded_any": occluded_any,
         "occluded_majority": occluded_majority,
