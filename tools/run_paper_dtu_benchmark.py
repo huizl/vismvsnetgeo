@@ -16,7 +16,6 @@ from datasets.data_io import read_pfm
 
 INTERNAL = ('Vis-MVSNet (Base)', 'BUS', 'Full')
 EXTERNAL = ('UCS-Net', 'SnowMVSNet')
-LABELS = (INTERNAL[0], *EXTERNAL, *INTERNAL[1:])
 REGIONS = ('full', 'occlusion', 'joint')
 HISTORICAL_KEYS = ('Base', 'Base+B', 'Base+A+B+C')
 
@@ -240,7 +239,9 @@ def score(args, protocol, configs, views):
             or setup['pair_file_sha256'] != digest(args.dtu_root / 'Cameras/pair.txt')
             or (setup['light'], setup['inference_views'], setup['references_per_scan']) != (3, 5, 49)):
         raise ValueError('Incompatible staged DTU input protocol.')
-    external = dict(zip(EXTERNAL, (args.ucs_output, args.snow_output)))
+    external = {label: path for label, path in zip(EXTERNAL, (args.ucs_output, args.snow_output))
+                if path is not None}
+    labels = (INTERNAL[0], *external, *INTERNAL[1:])
     options = configs[INTERNAL[0]]['options']
     timings, runtime_settings = runtime_comparison(args, scans, configs, external) if args.internal_runtime else ({}, None)
     combined = defaultdict(lambda: np.zeros(7, dtype=np.float64))
@@ -261,13 +262,13 @@ def score(args, protocol, configs, views):
         print(f'Scored {scan}.', flush=True)
     if not all(counts[2] > 0 for counts in combined.values()):
         raise ValueError('At least one region has no common prediction support.')
-    output = args.outdir / 'results'
+    output = args.outdir / ('results' if args.snow_output else 'results_ucs')
     write_csv(output / 'depth_per_scan.csv', rows)
     write_csv(output / 'depth_main_table.csv', [
         dict(model=label, **timings.get(label, {}), **{
             f'{region}_{key}': value
             for region in REGIONS for key, value in depth_metrics(combined[label, region]).items()
-        }) for label in LABELS])
+        }) for label in labels])
     json_write(output / 'score_protocol.json', dict(
         mask=args.mask, input=setup, geometry=options, internal_models=configs,
         external_depth_roots={k: str(v.resolve()) for k, v in external.items()},
@@ -290,7 +291,8 @@ def main():
     stage.add_argument('--scans', nargs='+', help='Stage a smoke-test subset. Omit for all 22 scans.')
     evaluate = commands.add_parser('score')
     evaluate.add_argument('--ucs-output', type=Path, required=True)
-    evaluate.add_argument('--snow-output', type=Path, required=True)
+    evaluate.add_argument('--snow-output', type=Path,
+                          help='Omit for a four-model UCS-Net comparison.')
     evaluate.add_argument('--mask', choices=('original', 'comparable_sources'), default='original')
     evaluate.add_argument('--internal-runtime', type=Path, help='Internal runtime CSV/protocol folder to merge timings.')
     args = parser.parse_args()
