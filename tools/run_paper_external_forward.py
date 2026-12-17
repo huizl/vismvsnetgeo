@@ -1,4 +1,4 @@
-"""Run official UCS-Net or SnowMVSNet on the staged inputs and record matched CUDA timings."""
+"""Run UCS-Net, GoMVS or SnowMVSNet on the staged inputs and record matched CUDA timings."""
 
 import argparse
 import csv
@@ -50,6 +50,63 @@ def ucs_adapter(args):
         return gpu['imgs'], gpu['proj_matrices'], gpu['depth_values']
 
     return dataset, model, sample, inputs, lambda output: output['stage3']['depth'], write_pfm, UCS_SETTINGS
+
+
+def align_normal(normal, original_camera, staged_camera):
+    """Map the full-frame normal prior onto the cropped DTU RGB rays."""
+    from PIL import Image
+
+    original = np.loadtxt(original_camera, skiprows=7, max_rows=3)
+    staged = np.loadtxt(staged_camera, skiprows=7, max_rows=3)
+    if normal.shape != (3, 384, 512) or not np.isfinite(normal).all():
+        raise ValueError(f'{original_camera}: expected a finite 512 x 384 normal map.')
+    transform = np.diag([512 / 1600, 384 / 1200, 1]) @ original @ np.linalg.inv(staged)
+    corners = transform @ np.array([[0, 640, 0, 640], [0, 0, 512, 512], [1, 1, 1, 1]])
+    if np.any(corners[:2] < 0) or np.any(corners[:2] > [[512], [384]]):
+        raise ValueError(f'{original_camera}: normal prior does not cover the requested rays.')
+    channels = [np.asarray(Image.fromarray(channel.astype(np.float32)).transform(
+        (640, 512), Image.AFFINE, tuple(transform[:2].ravel()), resample=Image.BILINEAR))
+        for channel in normal]
+    return np.stack(channels)
+
+
+def gomvs_adapter(args):
+    from datasets.general_eval import MVSDataset
+    from datasets.data_io import save_pfm
+    from models import GoMVS
+    from utils import tocuda
+
+    scans = read_json(args.input / 'input_protocol.json')['scans']
+    dataset = MVSDataset(str(args.input), str(args.normal_root), scans, 'test', 5, 192, 1.06,
+                         max_h=512, max_w=640, fix_res=False)
+    settings = dict(ndepths=[48, 32, 8], depth_interals_ratio=[4.0, 1.0, 0.5],
+                    cr_base_chs=[8, 8, 8], grad_method='detach', mode='test')
+    model = GoMVS(**settings)
+
+    def sample(batch):
+        import torch
+
+        scan, _, name = Path(batch['filename'][0].format('depth_est', '.pfm')).parts
+        ref = int(Path(name).stem)
+        filename = f'{ref:08d}_cam.txt'
+        original = args.gomvs_dtu / scan / 'cams' / filename
+        staged = args.input / scan / 'cams' / filename
+        cameras = batch['proj_matrices']['stage3'][0].numpy()
+        np.testing.assert_allclose(cameras[0, 0], np.loadtxt(original, skiprows=1, max_rows=4),
+                                   atol=1e-3, rtol=0)
+        np.testing.assert_allclose(cameras[0, 1, :3, :3], np.loadtxt(staged, skiprows=7, max_rows=3),
+                                   atol=1e-4, rtol=0)
+        normal = align_normal(batch['normal'][0].numpy(), original, staged)
+        batch['normal'] = torch.from_numpy(normal).unsqueeze(0)
+        return scan, ref, None, cameras
+
+    def inputs(batch):
+        gpu = tocuda(batch)
+        return gpu['imgs'], gpu['proj_matrices'], gpu['depth_values'], gpu['normal']
+
+    options = dict(settings, normal_root=str(args.normal_root), normal_camera_root=str(args.gomvs_dtu),
+                   normal_alignment='full-frame 1600x1200 to staged RGB via intrinsics', interval_scale=1.06)
+    return dataset, model, sample, inputs, lambda output: output['depth'], save_pfm, options
 
 
 def snow_adapter(args):
@@ -206,7 +263,9 @@ def write_protocol(args, setup, pairs, timing, revision, model_options, torch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('model', choices=('UCS-Net', 'SnowMVSNet'))
+    parser.add_argument('model', choices=('UCS-Net', 'SnowMVSNet', 'GoMVS'))
+    parser.add_argument('--gomvs-dtu', type=Path, help='Original 1600 x 1200 DTU camera root for GoMVS normals.')
+    parser.add_argument('--normal-root', type=Path, help='GoMVS test normal maps.')
     parser.add_argument('--repo', required=True, type=Path)
     parser.add_argument('--checkpoint', required=True, type=Path)
     parser.add_argument('--input', required=True, type=Path)
@@ -216,6 +275,8 @@ def main():
     parser.add_argument('--recover-protocol', action='store_true',
                         help='Write the missing protocol for complete UCS-Net predictions and timings from this GPU.')
     args = parser.parse_args()
+    if args.model == 'GoMVS' and not (args.normal_root and args.gomvs_dtu):
+        parser.error('GoMVS requires --normal-root and --gomvs-dtu.')
     if args.recover_protocol and args.model != 'UCS-Net':
         parser.error('--recover-protocol currently supports UCS-Net only.')
     if args.model == 'SnowMVSNet' and args.snow_options is None:
@@ -256,7 +317,7 @@ def main():
     from torch.utils.data import DataLoader
 
     sys.path.insert(0, str(args.repo))
-    adapter = ucs_adapter if args.model == 'UCS-Net' else snow_adapter
+    adapter = {'UCS-Net': ucs_adapter, 'SnowMVSNet': snow_adapter, 'GoMVS': gomvs_adapter}[args.model]
     dataset, model, sample, to_gpu, get_depth, write_pfm, model_options = adapter(args)
     torch.manual_seed(1)
     torch.backends.cudnn.benchmark = False
@@ -286,6 +347,9 @@ def main():
             depth = get_depth(output)[0].detach().cpu().numpy()
             if depth.ndim != 2:
                 raise ValueError(f'{key}: expected a two-dimensional depth map.')
+            if args.model == 'GoMVS' and (depth.shape != (512, 640) or not np.isfinite(depth).all()
+                                          or not (depth > 0).any()):
+                raise ValueError(f'{key}: invalid GoMVS depth output.')
             save_prediction(args, scan, ref, depth, cameras[0], write_pfm)
             del output, gpu
             seen.add(key)

@@ -1,4 +1,4 @@
-"""Stage the common DTU inputs and score Base, UCS-Net, SnowMVSNet, BUS and Full."""
+"""Stage the common DTU inputs and score internal and external depth predictions."""
 
 import argparse
 from collections import defaultdict
@@ -241,6 +241,16 @@ def score(args, protocol, configs, views):
         raise ValueError('Incompatible staged DTU input protocol.')
     external = {label: path for label, path in zip(EXTERNAL, (args.ucs_output, args.snow_output))
                 if path is not None}
+    if args.gomvs_output:
+        external['GoMVS'] = args.gomvs_output
+        for label in ('UCS-Net', 'GoMVS'):
+            record = json_read(external[label] / 'runtime_protocol.json')
+            staged_input = record['input_protocol']
+            if (record['model'] != label or record['image_tensor_shape'] != [1, 5, 3, 512, 640]
+                    or not set(scans) <= set(staged_input['scans'])
+                    or any(staged_input[k] != setup[k] for k in
+                           ('image_wh', 'light', 'inference_views', 'references_per_scan', 'pair_file_sha256'))):
+                raise ValueError(f'{label}: incompatible input protocol.')
     labels = (INTERNAL[0], *external, *INTERNAL[1:])
     options = configs[INTERNAL[0]]['options']
     timings, runtime_settings = runtime_comparison(args, scans, configs, external) if args.internal_runtime else ({}, None)
@@ -263,6 +273,8 @@ def score(args, protocol, configs, views):
     if not all(counts[2] > 0 for counts in combined.values()):
         raise ValueError('At least one region has no common prediction support.')
     output = args.outdir / ('results' if args.snow_output else 'results_ucs')
+    if args.gomvs_output:
+        output = args.outdir / ('results_all' if args.snow_output else 'results_ucs_gomvs')
     write_csv(output / 'depth_per_scan.csv', rows)
     write_csv(output / 'depth_main_table.csv', [
         dict(model=label, **timings.get(label, {}), **{
@@ -291,6 +303,7 @@ def main():
     stage.add_argument('--scans', nargs='+', help='Stage a smoke-test subset. Omit for all 22 scans.')
     evaluate = commands.add_parser('score')
     evaluate.add_argument('--ucs-output', type=Path, required=True)
+    evaluate.add_argument('--gomvs-output', type=Path, help='GoMVS predictions on the shared 640 x 512 inputs.')
     evaluate.add_argument('--snow-output', type=Path,
                           help='Omit for a four-model UCS-Net comparison.')
     evaluate.add_argument('--mask', choices=('original', 'comparable_sources'), default='original')
