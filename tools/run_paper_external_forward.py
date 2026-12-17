@@ -58,11 +58,15 @@ def align_normal(normal, original_camera, staged_camera):
 
     original = np.loadtxt(original_camera, skiprows=7, max_rows=3)
     staged = np.loadtxt(staged_camera, skiprows=7, max_rows=3)
-    if normal.shape != (3, 384, 512) or not np.isfinite(normal).all():
-        raise ValueError(f'{original_camera}: expected a finite 512 x 384 normal map.')
-    transform = np.diag([512 / 1600, 384 / 1200, 1]) @ original @ np.linalg.inv(staged)
+    if normal.ndim != 3 or normal.shape[0] != 3 or min(normal.shape) < 1:
+        raise ValueError(f'{original_camera}: expected a 3 x H x W normal map, got {normal.shape}.')
+    if not np.isfinite(normal).all():
+        raise ValueError(f'{original_camera}: normal map contains NaN or infinity.')
+    # GoMVS priors use different spatial grids across DTU scans.
+    height, width = normal.shape[1:]
+    transform = np.diag([width / 1600, height / 1200, 1]) @ original @ np.linalg.inv(staged)
     corners = transform @ np.array([[0, 640, 0, 640], [0, 0, 512, 512], [1, 1, 1, 1]])
-    if np.any(corners[:2] < 0) or np.any(corners[:2] > [[512], [384]]):
+    if np.any(corners[:2] < 0) or np.any(corners[:2] > [[width], [height]]):
         raise ValueError(f'{original_camera}: normal prior does not cover the requested rays.')
     channels = [np.asarray(Image.fromarray(channel.astype(np.float32)).transform(
         (640, 512), Image.AFFINE, tuple(transform[:2].ravel()), resample=Image.BILINEAR))
