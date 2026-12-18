@@ -16,8 +16,18 @@
 | `range_hyp` | Base+C | 001 | 011 |    DRF
 | `oa` | Base+A+B | 110 | 100 |         GOS+BUS
 | `oa_full` | Base+A+C | 101 | 111 |    GOS+DRF
-| `hyp` | Base+B+C | 011 | 001 |        BUS+DRF
-| `oa_hyp` | Base+A+B+C | 111 | 101 |   3个
+| `hyp` | Base+B+C | 011 | 001 |        3个
+| `oa_hyp` | Base+A+B+C | 111 | 101 |   BUS+DRF
+
+
+| `range`    | Base |        base
+| `oa_range` | Base+A |      GOS
+| `vis`      | Base+B        BUS
+| `range_hyp`| Base+C        DRF
+| `oa`       | Base+A+B      GOS+BUS
+| `oa_full`  | Base+A+C      GOS+DRF
+| `hyp`      | Base+A+B+C    3个
+| `oa_hyp`   | Base+B+C      BUS+DRF
 
 ## 计算与阅读方式
 

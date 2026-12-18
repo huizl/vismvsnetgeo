@@ -178,7 +178,7 @@ def export_depths(args, folder, protocol, scanlist):
                 print(f"{protocol['model_type']}: exported {idx + 1}/{len(dataset)} depth maps", flush=True)
 
 
-def fuse_scan(depth_dir, ply_path, args):
+def fuse_scan(depth_dir, ply_path, args, *, profile=False):
     start = perf_counter()
     device = getattr(args, 'fusion_device', 'cpu')
     arrays = fusion_backend(device)
@@ -192,6 +192,9 @@ def fuse_scan(depth_dir, ply_path, args):
         if arrays is not np:
             record['depth'] = arrays.as_tensor(record['depth'], device='cuda', dtype=arrays.float64)
         depths[view['view']] = record
+    if profile and arrays is not np:
+        arrays.cuda.synchronize()
+    loaded = perf_counter()
     clouds, valid = [], 0
     for view in views:
         missing = set(view['sources']) - depths.keys()
@@ -201,12 +204,18 @@ def fuse_scan(depth_dir, ply_path, args):
                                   args.pixel_threshold, args.relative_threshold, args.min_consistent, arrays)
         valid += count
         clouds.append(points)
+    # fuse_view has already copied every cloud to the host.
+    fused = perf_counter()
     points = np.concatenate(clouds)
     if not len(points):
         raise ValueError(f'{depth_dir}: geometric filtering retained no points')
     write_ply(ply_path, points)
-    return dict(reference_views=len(views), valid_depth_pixels=valid, retained_points=len(points),
-                retention=len(points) / valid, fusion_seconds=perf_counter() - start)
+    finished = perf_counter()
+    result = dict(reference_views=len(views), valid_depth_pixels=valid, retained_points=len(points),
+                  retention=len(points) / valid, fusion_seconds=finished - start)
+    if profile:
+        result.update(load_transfer_s=loaded-start, geometry_s=fused-loaded, pack_write_s=finished-fused)
+    return result
 
 
 def score_cloud(args, scan, ply_path):
