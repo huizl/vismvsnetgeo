@@ -115,7 +115,13 @@ def main():
         old = RULES[::2]
         if args.infer:
             collect(args, series, samples, half, old)
-            run_series(args, series, half, rules=('kappa_sigma',))
+            folder = args.outdir / 'kappa_sigma' / series / 'Base+B'
+            complete = all((folder / '{scan}_view{view:02d}_light{light}'.format(**s) / name).is_file()
+                           for s in samples for name in ('arrays.npz', 'metadata.json'))
+            if complete:
+                print(f'{series}: reusing existing kappa_sigma exports, checking all pairs', flush=True)
+            else:
+                run_series(args, series, half, rules=('kappa_sigma',))
         panel, details, ids = collect(args, series, samples, half, old if args.preflight else RULES)
         if args.preflight:
             geometry.extend(offline_geometry(args, series, samples))

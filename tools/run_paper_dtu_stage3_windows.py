@@ -53,8 +53,17 @@ def compare_sample(folders, sample, half_width, comparison='bounded_kappa_sigma'
     intervention_fields = {'paper_stage3_window', 'paper_stage3_half_width', 'outdir', 'paper_dumpdir'}
     protocols = [{k: v for k, v in meta['eval_args'].items() if k not in intervention_fields}
                  for meta in metadata]
+    # Exports before the residual intervention flag omit its default (None).
+    for protocol in protocols:
+        protocol.setdefault('paper_stage3_residual', None)
     if protocols[0] != protocols[1]:
-        raise ValueError(f'{key}: paired evaluation parameters differ')
+        left, right = protocols
+        diff = {k: (left.get(k, '<missing>'), right.get(k, '<missing>'))
+                for k in sorted(left.keys() | right.keys())
+                if k not in left or k not in right or left[k] != right[k]}
+        raise ValueError(f'{key}: paired evaluation parameters differ (matched_fixed, {comparison}): {diff}')
+    if protocols[0]['paper_stage3_residual'] is not None:
+        raise ValueError(f'{key}: unexpected residual intervention in window comparison')
 
     with np.load(paths[0] / 'arrays.npz', allow_pickle=False) as fixed, \
          np.load(paths[1] / 'arrays.npz', allow_pickle=False) as bounded:
