@@ -126,7 +126,8 @@ def snow_adapter(args):
     entry = args.repo / 'test_mvs4.py'
     original = sys.argv
     try:
-        sys.argv = [str(entry), '--testpath', str(args.input), '--testlist', str(args.input / 'scans.txt'),
+        sys.argv = [str(entry), '--dataset', 'general_eval4',
+                    '--testpath', str(args.input), '--testlist', str(args.input / 'scans.txt'),
                     '--loadckpt', str(args.checkpoint), '--outdir', str(args.output), '--num_view', '5',
                     '--batch_size', '1', '--max_h', '512', '--max_w', '640', *options]
         official = runpy.run_path(str(entry), run_name='snow_official_adapter')
@@ -341,6 +342,9 @@ def main():
             if key not in pairs or key in seen or (sources is not None and sources != pairs[key]):
                 raise ValueError(f'{key}: unexpected reference or source views from the official loader.')
             images = batch['imgs']
+            if args.model == 'SnowMVSNet' and isinstance(images, (list, tuple)):
+                # general_eval4 returns one CHW tensor per view. Keep the native list for forward.
+                images = torch.stack(images, dim=1)
             if tuple(images.shape) != (1, 5, 3, 512, 640) or images.dtype != torch.float32:
                 raise ValueError(f'{key}: unexpected model input {tuple(images.shape)}, {images.dtype}.')
             expected_poses = [poses[scan, frame] for frame in (ref, *pairs[key])]
@@ -351,9 +355,9 @@ def main():
             depth = get_depth(output)[0].detach().cpu().numpy()
             if depth.ndim != 2:
                 raise ValueError(f'{key}: expected a two-dimensional depth map.')
-            if args.model == 'GoMVS' and (depth.shape != (512, 640) or not np.isfinite(depth).all()
+            if args.model in ('GoMVS', 'SnowMVSNet') and (depth.shape != (512, 640) or not np.isfinite(depth).all()
                                           or not (depth > 0).any()):
-                raise ValueError(f'{key}: invalid GoMVS depth output.')
+                raise ValueError(f'{key}: invalid {args.model} depth output.')
             save_prediction(args, scan, ref, depth, cameras[0], write_pfm)
             del output, gpu
             seen.add(key)

@@ -241,6 +241,11 @@ def score(args, protocol, configs, views):
         raise ValueError('Incompatible staged DTU input protocol.')
     external = {label: path for label, path in zip(EXTERNAL, (args.ucs_output, args.snow_output))
                 if path is not None}
+    if args.patchmatch_output:
+        record = json_read(args.patchmatch_output / 'inference_protocol.json')
+        if record['model'] != 'PatchmatchNet' or record['input'] != setup:
+            raise ValueError('PatchmatchNet predictions do not match staged inputs')
+        external['PatchmatchNet'] = args.patchmatch_output
     if args.gomvs_output:
         external['GoMVS'] = args.gomvs_output
         for label in ('UCS-Net', 'GoMVS'):
@@ -275,6 +280,8 @@ def score(args, protocol, configs, views):
     output = args.outdir / ('results' if args.snow_output else 'results_ucs')
     if args.gomvs_output:
         output = args.outdir / ('results_all' if args.snow_output else 'results_ucs_gomvs')
+    if args.patchmatch_output:
+        output = args.outdir / ('results_patchmatch_' + args.mask)
     write_csv(output / 'depth_per_scan.csv', rows)
     write_csv(output / 'depth_main_table.csv', [
         dict(model=label, **timings.get(label, {}), **{
@@ -302,7 +309,8 @@ def main():
     stage = commands.add_parser('prepare')
     stage.add_argument('--scans', nargs='+', help='Stage a smoke-test subset. Omit for all 22 scans.')
     evaluate = commands.add_parser('score')
-    evaluate.add_argument('--ucs-output', type=Path, required=True)
+    evaluate.add_argument('--ucs-output', type=Path)
+    evaluate.add_argument('--patchmatch-output', type=Path)
     evaluate.add_argument('--gomvs-output', type=Path, help='GoMVS predictions on the shared 640 x 512 inputs.')
     evaluate.add_argument('--snow-output', type=Path,
                           help='Omit for a four-model UCS-Net comparison.')
@@ -317,6 +325,11 @@ def main():
             parser.error('Use unique scans from the DTU test set.')
         prepare(args, scans, views)
     else:
+        if args.patchmatch_output:
+            if args.ucs_output or args.snow_output or args.gomvs_output or args.internal_runtime:
+                parser.error('PatchmatchNet accuracy scoring uses only the internal depth cache.')
+        elif not args.ucs_output:
+            parser.error('Supply --ucs-output or --patchmatch-output')
         score(args, protocol, configs, views)
 
 
