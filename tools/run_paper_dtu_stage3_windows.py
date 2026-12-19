@@ -16,9 +16,9 @@ RULES = ('matched_fixed', 'bounded_kappa_sigma')
 REGIONS = ('full', 'occluded_any', 'large_disp_and_occluded')
 
 
-def run_series(args, series, half_width):
+def run_series(args, series, half_width, rules=RULES):
     options = json.loads(args.eval_args_json.read_text(encoding='utf-8'))
-    for rule in RULES:
+    for rule in rules:
         folder = args.outdir / rule
         folder.mkdir(parents=True, exist_ok=True)
         options_path = folder / f'{series}_eval_args.json'
@@ -35,12 +35,14 @@ def run_series(args, series, half_width):
         ], check=True, cwd=ROOT)
 
 
-def compare_sample(folders, sample, half_width):
+def compare_sample(folders, sample, half_width, comparison='bounded_kappa_sigma'):
     key = f"{sample['scan']}_view{sample['view']:02d}_light{sample['light']}"
     paths = [folder / key for folder in folders]
     metadata = [json.loads((path / 'metadata.json').read_text(encoding='utf-8')) for path in paths]
-    for rule, meta in zip(RULES, metadata):
+    for rule, meta in zip(('matched_fixed', comparison), metadata):
         args = meta['eval_args']
+        if any(meta[k] != v for k, v in sample.items()) or meta['source_views'] != meta['region_source_views']:
+            raise ValueError(f'{key}: sample or source views differ')
         if meta['raw_model_type'] != 'vis' or meta['raw_csv_code'] != '000' or args['paper_stage3_window'] != rule:
             raise ValueError(f'{key}: wrong checkpoint variant or window rule')
         if rule == 'matched_fixed' and args['paper_stage3_half_width'] != half_width:
@@ -68,7 +70,7 @@ def compare_sample(folders, sample, half_width):
                                         ('center', 'std', 'interval', 'global_min', 'global_max'))
         fixed_bounds = (np.clip(center - half_width, lo, hi), np.clip(center + half_width, lo, hi))
         windows, _ = search_bounds(center, std, interval, lo, hi, int(fixed[prefix + 'count']), protocols[0])
-        for export, bounds in ((fixed, fixed_bounds), (bounded, windows['bounded_kappa_sigma'])):
+        for export, bounds in ((fixed, fixed_bounds), (bounded, windows[comparison])):
             for field, expected in zip(('actual_min', 'actual_max'), bounds):
                 if not np.allclose(export[prefix + field], expected, atol=1e-3, rtol=0):
                     raise ValueError(f'{key}: stage-three candidates differ from requested bounds')

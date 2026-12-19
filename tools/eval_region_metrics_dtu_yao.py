@@ -54,7 +54,7 @@ def parse_args():
                         help='Optional actual prediction export, grouped by analysis configuration.')
     parser.add_argument('--paper_sample_keys', default=None,
                         help='JSON selected scan/view/light keys; limits evaluation to these samples.')
-    parser.add_argument('--paper_stage3_window', choices=('matched_fixed', 'bounded_kappa_sigma'))
+    parser.add_argument('--paper_stage3_window', choices=('matched_fixed', 'kappa_sigma', 'bounded_kappa_sigma'))
     parser.add_argument('--paper_stage3_half_width', type=float)
     parser.add_argument('--paper_stage3_residual', choices=('on', 'off'),
                         help='Paired paper inference: retain or zero only the stage-three fusion residual.')

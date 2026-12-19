@@ -570,11 +570,16 @@ class VisMVSModel(nn.Module):
         if stage3_window is not None:
             if stage3_window == 'matched_fixed':
                 half_width = stage3_half_width
-            else:
+            elif stage3_window == 'kappa_sigma':
+                # No stage-relative limits. Global clipping and endpoints are shared below.
+                half_width = self.range_sigma_scale * std_2_up
+            elif stage3_window == 'bounded_kappa_sigma':
                 nominal = (self.s3_dnum // 2) * s3_interval.view(B, 1, 1)
                 half_width = torch.clamp(self.range_sigma_scale * std_2_up,
                                          min=self.range_min_scale * nominal,
                                          max=self.range_max_scale * nominal)
+            else:
+                raise ValueError(f'Unknown stage-three window: {stage3_window}')
             lower, upper = base_start.view(B, 1, 1), global_max.view(B, 1, 1)
             start = torch.clamp(depth_2_up - half_width, min=lower, max=upper)
             end = torch.clamp(depth_2_up + half_width, min=lower, max=upper)
